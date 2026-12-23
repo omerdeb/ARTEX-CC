@@ -22,7 +22,7 @@ func makeInsertAssets(store Store, taskID int64) Tool {
 		Category: CategoryAssets,
 		Description: "Register newly discovered assets in bulk; multiple types can be mixed in one call (see the type enum).\n" +
 			"Required fields per type: root_domain->domain; ip->ip (must be IPv4/IPv6, not a hostname); subdomain->domain; app->app_name; service(HTTP)->url; service(non-HTTP)->service_name+port (at least one of ip/domain); endpoint->url+method. See each field's own description for the rest.\n" +
-			"auth/technologies/params are append-merged, not overwritten.\n" +
+			"auth/technologies/params are append-merged, not overwritten. Any other value you give for an asset already recorded replaces the stored one. Fields you leave out keep their value, and so do ones given as null, an empty string, an empty list or port 0.\n" +
 			"Returns: {results:[{index,id,type}], errors:[{index,error}]}",
 		Schema: obj(map[string]any{
 			"assets": map[string]any{
@@ -36,8 +36,8 @@ func makeInsertAssets(store Store, taskID int64) Tool {
 					},
 					"domain":        str("root domain or subdomain (required for root_domain/subdomain)"),
 					"icp":           str("ICP registration number (optional)"),
-					"record_type":   str("DNS record type: A/AAAA/CNAME/MX etc. (optional for subdomain)"),
-					"record_value":  arr(map[string]any{"type": "string"}, "list of DNS record values (optional for subdomain)"),
+					"record_type":   str("DNS record type: A/AAAA/CNAME/MX etc. (optional for subdomain); each type of a domain is its own asset"),
+					"record_value":  arr(map[string]any{"type": "string"}, "list of DNS record values (optional for subdomain); replaces the values stored for that record type, or for the domain without one when record_type is left out"),
 					"ip":            str("IP address (must be IPv4/IPv6, not a hostname; required for ip type)"),
 					"bound_domains": arr(map[string]any{"type": "string"}, "list of domains bound to this IP (optional for ip type)"),
 					"open_ports": map[string]any{
@@ -50,7 +50,7 @@ func makeInsertAssets(store Store, taskID int64) Tool {
 					"category":       str("application category (optional)"),
 					"description":    str("application description (optional)"),
 					"app_icp":        str("application ICP registration (optional)"),
-					"company_id":     intp("owning company id (optional for app type)"),
+					"company_id":     intp("owning company id from list_companies or add_company_scope (optional for app type); an id with no such company is kept only as unverified_company_id"),
 					"url":            str("full URL including scheme and port (required for HTTP service)"),
 					"status_code":    intp("HTTP response status code (optional)"),
 					"content_length": intp("HTTP response body size in bytes (optional)"),

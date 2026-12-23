@@ -60,6 +60,7 @@ type Asset struct {
 type AssetInput struct {
 	Type         string          `json:"type"`
 	Domain       string          `json:"domain,omitempty"`
+	RecordType   string          `json:"record_type,omitempty"`
 	IP           string          `json:"ip,omitempty"`
 	Port         *int            `json:"port,omitempty"`
 	URL          string          `json:"url,omitempty"`
@@ -179,6 +180,7 @@ func (s *Store) InsertAsset(ctx context.Context, taskID int64, item tools.AssetI
 	internal := AssetInput{
 		Type:         item.Type,
 		Domain:       item.Domain,
+		RecordType:   item.RecordType,
 		IP:           item.IP,
 		URL:          item.URL,
 		ServiceName:  item.ServiceName,
@@ -221,9 +223,6 @@ func (s *Store) InsertAsset(ctx context.Context, taskID int64, item tools.AssetI
 	if item.AppICP != "" {
 		extra["app_icp"] = item.AppICP
 	}
-	if item.CompanyID != nil {
-		extra["company_id"] = *item.CompanyID
-	}
 	if len(item.Technologies) > 0 {
 		internal.Technologies = item.Technologies
 	}
@@ -263,9 +262,23 @@ func (s *Store) InsertAsset(ctx context.Context, taskID int64, item tools.AssetI
 		return 0, err
 	}
 	defer tx.Rollback() //nolint:errcheck
-	id, err := insertAssetReturningID(tx, taskID, internal)
+	id, err := insertAssetReturningID(tx, taskID, internal, false)
 	if err != nil {
 		return 0, fmt.Errorf("insert %s: %w", item.Type, err)
+	}
+	if item.CompanyID != nil {
+		// An id with no such company never counts as the asset's company, even
+		// if one is created with it later.
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE assets
+			SET company_id = c.id, company_source = 'explicit',
+			    extra = CASE WHEN c.id IS NULL THEN extra || jsonb_build_object('unverified_company_id', $2::bigint) ELSE extra - 'unverified_company_id' END
+			FROM (SELECT (SELECT id FROM companies WHERE id = $2) AS id) c
+			WHERE assets.id = $1 AND (c.id IS NOT NULL OR assets.company_id IS NULL)`,
+			id, *item.CompanyID,
+		); err != nil {
+			return 0, fmt.Errorf("set company: %w", err)
+		}
 	}
 	if err := s.saveAssetURLCredential(ctx, tx, taskID, internal.URL); err != nil {
 		return 0, fmt.Errorf("save url credential: %w", err)
@@ -273,13 +286,36 @@ func (s *Store) InsertAsset(ctx context.Context, taskID int64, item tools.AssetI
 	return id, tx.Commit()
 }
 
-func insertAssetReturningID(tx *sql.Tx, taskID int64, item AssetInput) (int64, error) {
+// insertAssetReturningID adds item, or updates the asset already stored for it:
+// values in item replace the stored ones, or with fillMissing are only added
+// where none is stored. Technologies, auth and params are merged either way.
+func insertAssetReturningID(tx *sql.Tx, taskID int64, item AssetInput, fillMissing bool) (int64, error) {
 	extra := json.RawMessage("{}")
 	if len(item.Extra) > 0 {
 		extra = item.Extra
 	}
 	item.URL = NormalizeAssetURL(item.URL)
-	mergeTasks := `array(SELECT DISTINCT unnest(assets.task_ids || ARRAY[$1::bigint]))`
+	winner, other := "EXCLUDED", "assets"
+	if fillMissing {
+		winner, other = other, winner
+	}
+	update := func(cols ...string) string {
+		set := `task_ids = array(SELECT DISTINCT unnest(assets.task_ids || ARRAY[$1::bigint])),
+			    extra = ` + other + `.extra || ` + winner + `.extra || COALESCE((
+			        SELECT jsonb_object_agg(k, items) FROM (
+			            SELECT k, jsonb_agg(item ORDER BY n) AS items FROM (
+			                SELECT k, item, min(n) AS n
+			                FROM unnest(ARRAY['auth','params']) k,
+			                     jsonb_array_elements('[]'::jsonb || (assets.extra->k) || (EXCLUDED.extra->k)) WITH ORDINALITY e(item, n)
+			                WHERE item <> 'null'
+			                GROUP BY k, item) entries
+			            GROUP BY k) lists), '{}'),
+			    last_seen = now()`
+		for _, c := range cols {
+			set += ", " + c + " = COALESCE(" + winner + "." + c + ", " + other + "." + c + ")"
+		}
+		return set
+	}
 
 	var id int64
 	switch item.Type {
@@ -292,7 +328,7 @@ func insertAssetReturningID(tx *sql.Tx, taskID int64, item AssetInput) (int64, e
 			INSERT INTO assets (type, domain, root_domain, task_ids, extra)
 			VALUES ('root_domain', $2, $2, ARRAY[$1::bigint], $3)
 			ON CONFLICT (domain) WHERE type='root_domain' DO UPDATE
-			SET task_ids = `+mergeTasks+`, last_seen = now()
+			SET `+update()+`
 			RETURNING id`,
 			taskID, d, extra).Scan(&id)
 		return id, err
@@ -307,7 +343,7 @@ func insertAssetReturningID(tx *sql.Tx, taskID int64, item AssetInput) (int64, e
 			INSERT INTO assets (type, ip, c_segment, task_ids, extra)
 			VALUES ('ip', $2, $3::cidr, ARRAY[$1::bigint], $4)
 			ON CONFLICT (ip) WHERE type='ip' DO UPDATE
-			SET task_ids = `+mergeTasks+`, last_seen = now()
+			SET `+update()+`
 			RETURNING id`,
 			taskID, ip, cseg, extra).Scan(&id)
 		return id, err
@@ -318,15 +354,38 @@ func insertAssetReturningID(tx *sql.Tx, taskID int64, item AssetInput) (int64, e
 			return 0, fmt.Errorf("subdomain requires domain")
 		}
 		rd, _ := RootDomain(d)
+		if !fillMissing {
+			// Concurrent inserts of one domain could each miss the other's row.
+			// An import skips this: one lock per subdomain in a single
+			// transaction can exhaust the server's lock table.
+			if _, err := tx.Exec(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, "subdomain "+d); err != nil {
+				return 0, err
+			}
+		}
+		recordType := strings.ToUpper(strings.TrimSpace(item.RecordType))
+		// A subdomain with its type only in extra takes it into the column, and
+		// one with no type or value becomes the asset for this type.
+		if _, err := tx.Exec(`
+			UPDATE assets SET record_type = COALESCE(NULLIF(`+recordTypeExpr+`,''), $2)
+			WHERE type='subdomain' AND domain = $1 AND COALESCE(record_type,'') = ''
+			  AND (`+recordTypeExpr+` <> '' OR ($2 <> '' AND COALESCE(extra->'record_value','null') IN ('null','[]')))
+			  AND COALESCE(NULLIF(`+recordTypeExpr+`,''), $2) <> ALL (
+			      SELECT t.record_type FROM assets t WHERE t.type='subdomain' AND t.domain = $1 AND t.record_type IS NOT NULL)`,
+			d, recordType); err != nil {
+			return 0, err
+		}
+		// With no type or value, update an asset the domain already has, the
+		// untyped one first.
 		err := tx.QueryRow(`
-			INSERT INTO assets (type, domain, root_domain, ip, task_ids, extra)
-			VALUES ('subdomain', $2, $3, NULLIF($4,''), ARRAY[$1::bigint], $5)
+			INSERT INTO assets (type, domain, root_domain, ip, task_ids, extra, record_type)
+			VALUES ('subdomain', $2, $3, NULLIF($4,''), ARRAY[$1::bigint], $5,
+			        CASE WHEN $6 <> '' THEN $6
+			             WHEN COALESCE($5::jsonb->'record_value','null') IN ('null','[]') THEN
+			                 (SELECT record_type FROM assets WHERE type='subdomain' AND domain = $2 ORDER BY record_type NULLS FIRST LIMIT 1) END)
 			ON CONFLICT (domain, COALESCE(record_type,'')) WHERE type='subdomain' DO UPDATE
-			SET task_ids = `+mergeTasks+`,
-			    ip = COALESCE(NULLIF(EXCLUDED.ip,''), assets.ip),
-			    last_seen = now()
+			SET `+update("ip")+`
 			RETURNING id`,
-			taskID, d, rd, strings.TrimSpace(item.IP), extra).Scan(&id)
+			taskID, d, rd, strings.TrimSpace(item.IP), extra, recordType).Scan(&id)
 		return id, err
 
 	case AssetService:
@@ -342,9 +401,8 @@ func insertAssetReturningID(tx *sql.Tx, taskID int64, item AssetInput) (int64, e
 				INSERT INTO assets (type, service_type, url, domain, ip, port, technologies, task_ids, extra)
 				VALUES ('service', 'http', $2, NULLIF($3,''), NULLIF($4,''), $5, $6::text[], ARRAY[$1::bigint], $7)
 				ON CONFLICT (url) WHERE type='service' AND service_type='http' DO UPDATE
-				SET task_ids = `+mergeTasks+`,
-				    technologies = COALESCE((SELECT array_agg(DISTINCT t) FROM unnest(assets.technologies || EXCLUDED.technologies) t), '{}'),
-				    last_seen = now()
+				SET `+update("domain", "ip", "port")+`,
+				    technologies = COALESCE((SELECT array_agg(DISTINCT t) FROM unnest(assets.technologies || EXCLUDED.technologies) t), '{}')
 				RETURNING id`,
 				taskID, item.URL, DomainKey(item.Domain), strings.TrimSpace(item.IP), item.Port, stringArray(item.Technologies), extra).Scan(&id)
 			return id, err
@@ -356,7 +414,7 @@ func insertAssetReturningID(tx *sql.Tx, taskID int64, item AssetInput) (int64, e
 			INSERT INTO assets (type, service_type, service_name, domain, ip, port, task_ids, extra)
 			VALUES ('service', 'other', $2, NULLIF($3,''), NULLIF($4,''), $5, ARRAY[$1::bigint], $6)
 			ON CONFLICT (COALESCE(domain,''), COALESCE(ip,''), port, service_name) WHERE type='service' AND service_type='other' DO UPDATE
-			SET task_ids = `+mergeTasks+`, last_seen = now()
+			SET `+update()+`
 			RETURNING id`,
 			taskID, item.ServiceName, DomainKey(item.Domain), strings.TrimSpace(item.IP), item.Port, extra).Scan(&id)
 		return id, err
@@ -369,7 +427,7 @@ func insertAssetReturningID(tx *sql.Tx, taskID int64, item AssetInput) (int64, e
 			INSERT INTO assets (type, url, method, domain, ip, task_ids, extra)
 			VALUES ('endpoint', $2, $3, NULLIF($4,''), NULLIF($5,''), ARRAY[$1::bigint], $6)
 			ON CONFLICT (url, method) WHERE type='endpoint' DO UPDATE
-			SET task_ids = `+mergeTasks+`, last_seen = now()
+			SET `+update("domain", "ip")+`
 			RETURNING id`,
 			taskID, item.URL, strings.ToUpper(item.Method), DomainKey(item.Domain), strings.TrimSpace(item.IP), extra).Scan(&id)
 		return id, err
@@ -380,9 +438,7 @@ func insertAssetReturningID(tx *sql.Tx, taskID int64, item AssetInput) (int64, e
 				INSERT INTO assets (type, bundle_id, app_name, domain, task_ids, extra)
 				VALUES ('app', $2, NULLIF($3,''), NULLIF($4,''), ARRAY[$1::bigint], $5)
 				ON CONFLICT (bundle_id) WHERE type='app' AND bundle_id IS NOT NULL DO UPDATE
-				SET task_ids = `+mergeTasks+`,
-				    app_name = COALESCE(NULLIF(EXCLUDED.app_name,''), assets.app_name),
-				    last_seen = now()
+				SET `+update("app_name", "domain")+`
 				RETURNING id`,
 				taskID, item.BundleID, item.AppName, DomainKey(item.Domain), extra).Scan(&id)
 			return id, err
@@ -394,7 +450,7 @@ func insertAssetReturningID(tx *sql.Tx, taskID int64, item AssetInput) (int64, e
 			INSERT INTO assets (type, app_name, domain, task_ids, extra)
 			VALUES ('app', $2, NULLIF($3,''), ARRAY[$1::bigint], $4)
 			ON CONFLICT (app_name) WHERE type='app' AND bundle_id IS NULL DO UPDATE
-			SET task_ids = `+mergeTasks+`, last_seen = now()
+			SET `+update("domain")+`
 			RETURNING id`,
 			taskID, item.AppName, DomainKey(item.Domain), extra).Scan(&id)
 		return id, err
@@ -576,6 +632,12 @@ func assetToTools(a Asset) tools.Asset {
 				data[k] = v
 			}
 		}
+	}
+	if a.RecordType != "" {
+		data["record_type"] = a.RecordType
+	}
+	if a.CompanyID != nil {
+		data["company_id"] = *a.CompanyID
 	}
 	label := assetLabel(a)
 	return tools.Asset{ID: a.ID, Type: a.Type, Label: label, Data: data}

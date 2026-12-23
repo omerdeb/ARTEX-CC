@@ -74,6 +74,7 @@ func makeImportEngagement(store Store) Tool {
 		Category: CategoryReporting,
 		Description: "Import a previously exported engagement from JSON. " +
 			"Creates a new engagement with all the imported data (assets, graph, findings, credentials, coverage, scope). " +
+			"An asset already in the database keeps its stored values and gains only the ones it lacks, including missing auth, params and technologies entries. " +
 			"command_captures metadata is not imported into the capture store and does not verify facts. " +
 			"Returns the new task_id and exploration_id.",
 		Schema: obj(map[string]any{
@@ -100,11 +101,21 @@ func makeImportEngagement(store Store) Tool {
 				return errResult(err.Error()), nil
 			}
 
-			return jsonResult(map[string]any{
+			out := map[string]any{
 				"task_id":        taskID,
 				"exploration_id": explorationID,
 				"message":        "engagement imported successfully",
-			})
+			}
+			noPassword := 0
+			for _, c := range export.Credentials {
+				if _, ok := c["password"].(string); !ok {
+					noPassword++
+				}
+			}
+			if noPassword > 0 {
+				out["warning"] = fmt.Sprintf("credentials in the export with no readable password: %d; they were imported without one; use save_task_credential to record the missing passwords", noPassword)
+			}
+			return jsonResult(out)
 		},
 	}
 }

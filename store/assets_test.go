@@ -126,6 +126,7 @@ func TestAssetToTools(t *testing.T) {
 		StatusCode:   &statusCode,
 		Technologies: []string{"nginx"},
 		PageTitle:    "Example",
+		ServiceType:  "http",
 		ServiceName:  "web",
 		BundleID:     "com.example",
 		AppName:      "Example App",
@@ -152,6 +153,9 @@ func TestAssetToTools(t *testing.T) {
 	if ta.Data["port"] != 443 {
 		t.Errorf("Data[port] = %v", ta.Data["port"])
 	}
+	if ta.Data["service_type"] != "http" {
+		t.Errorf("Data[service_type] = %v, want http", ta.Data["service_type"])
+	}
 	if ta.Data["custom"] != "value" {
 		t.Errorf("Data[custom] = %v", ta.Data["custom"])
 	}
@@ -169,6 +173,9 @@ func TestAssetToToolsMinimal(t *testing.T) {
 	}
 	if _, ok := ta.Data["url"]; ok {
 		t.Error("empty url should not be in Data")
+	}
+	if _, ok := ta.Data["service_type"]; ok {
+		t.Error("empty service_type should not be in Data")
 	}
 }
 
